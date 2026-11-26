@@ -1,8 +1,11 @@
 import { Router } from 'express';
 import { PrismaClient, WorkspaceRole } from '@prisma/client';
+import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+router.use(requireAuth);
 
 const emitRealtime = (req: any, event: string, data: any) => {
   const io = req.app.get('io');
@@ -14,22 +17,15 @@ const emitRealtime = (req: any, event: string, data: any) => {
 // List all workspaces with detailed stats for the Overview Dashboard
 router.get('/', async (req, res) => {
   try {
-    const { userId } = req.query;
-
-    let user = null;
-    if (userId) {
-      user = await prisma.user.findUnique({ where: { id: String(userId) } });
-    }
-
-    // Admins have company-wide access to all workspaces
-    const isGlobalAdmin = user?.role === 'ADMIN';
+    const actorId = req.user!.id;
+    const isGlobalAdmin = req.user!.role === 'ADMIN';
 
     let whereClause: any = {};
-    if (userId && !isGlobalAdmin) {
+    if (!isGlobalAdmin) {
       whereClause = {
         OR: [
-          { ownerId: String(userId) },
-          { members: { some: { userId: String(userId) } } }
+          { ownerId: actorId },
+          { members: { some: { userId: actorId } } }
         ]
       };
     }
@@ -61,7 +57,7 @@ router.get('/', async (req, res) => {
     });
 
     // If 0 workspaces found for a valid user, auto-join them to the default company workspace
-    if (workspaces.length === 0 && userId && user) {
+    if (workspaces.length === 0) {
       const defaultWorkspace = await prisma.workspace.findFirst({
         include: {
           owner: true,
@@ -89,14 +85,14 @@ router.get('/', async (req, res) => {
           where: {
             workspaceId_userId: {
               workspaceId: defaultWorkspace.id,
-              userId: user.id
+              userId: actorId
             }
           },
           update: {},
           create: {
             workspaceId: defaultWorkspace.id,
-            userId: user.id,
-            role: user.role === 'ADMIN' ? WorkspaceRole.ADMIN : WorkspaceRole.MEMBER
+            userId: actorId,
+            role: isGlobalAdmin ? WorkspaceRole.ADMIN : WorkspaceRole.MEMBER
           }
         });
 
@@ -113,10 +109,11 @@ router.get('/', async (req, res) => {
 // Create new Workspace
 router.post('/', async (req, res) => {
   try {
-    const { name, description, icon, color, ownerId } = req.body;
+    const { name, description, icon, color } = req.body;
+    const ownerId = req.user!.id;
 
-    if (!name || !ownerId) {
-      return res.status(400).json({ error: 'Workspace name and ownerId are required' });
+    if (!name) {
+      return res.status(400).json({ error: 'Workspace name is required' });
     }
 
     const workspace = await prisma.workspace.create({
@@ -176,7 +173,8 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, description, icon, color, userId } = req.body;
+    const { name, description, icon, color } = req.body;
+    const actorId = req.user!.id;
 
     const existing = await prisma.workspace.findUnique({
       where: { id },
@@ -187,14 +185,11 @@ router.patch('/:id', async (req, res) => {
       return res.status(404).json({ error: 'Workspace not found' });
     }
 
-    if (userId) {
-      const user = await prisma.user.findUnique({ where: { id: userId } });
-      const isOwner = existing.ownerId === userId;
-      const isAdmin = user?.role === 'ADMIN' || existing.members.some(m => m.userId === userId && m.role === 'ADMIN');
-      const isMember = existing.members.some(m => m.userId === userId);
-      if (!isOwner && !isAdmin && !isMember) {
-        return res.status(403).json({ error: 'Permission denied: Only workspace members, owners, or admins can edit this workspace' });
-      }
+    const isOwner = existing.ownerId === actorId;
+    const isAdmin = req.user!.role === 'ADMIN' || existing.members.some(m => m.userId === actorId && (m.role === 'ADMIN' || m.role === 'OWNER'));
+    const isMember = existing.members.some(m => m.userId === actorId && m.role !== 'VIEWER');
+    if (!isOwner && !isAdmin && !isMember) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace members, owners, or admins can edit this workspace' });
     }
 
     const updated = await prisma.workspace.update({
@@ -237,8 +232,23 @@ router.post('/:id/invite', async (req, res) => {
   try {
     const { id } = req.params;
     const { userId, role } = req.body;
+    const actorId = req.user!.id;
 
     if (!userId) return res.status(400).json({ error: 'userId is required' });
+
+    const ws = await prisma.workspace.findUnique({
+      where: { id },
+      include: { members: true }
+    });
+    if (!ws) return res.status(404).json({ error: 'Workspace not found' });
+
+    const canManage =
+      req.user!.role === 'ADMIN' ||
+      ws.ownerId === actorId ||
+      ws.members.some((m) => m.userId === actorId && (m.role === 'OWNER' || m.role === 'ADMIN'));
+    if (!canManage) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owners or admins can invite members' });
+    }
 
     const existing = await prisma.workspaceMember.findUnique({
       where: {
@@ -271,9 +281,24 @@ router.post('/:id/invite-batch', async (req, res) => {
   try {
     const { id } = req.params;
     const { userIds, role } = req.body;
+    const actorId = req.user!.id;
 
     if (!Array.isArray(userIds) || userIds.length === 0) {
       return res.status(400).json({ error: 'userIds array is required' });
+    }
+
+    const ws = await prisma.workspace.findUnique({
+      where: { id },
+      include: { members: true }
+    });
+    if (!ws) return res.status(404).json({ error: 'Workspace not found' });
+
+    const canManage =
+      req.user!.role === 'ADMIN' ||
+      ws.ownerId === actorId ||
+      ws.members.some((m) => m.userId === actorId && (m.role === 'OWNER' || m.role === 'ADMIN'));
+    if (!canManage) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owners or admins can invite members' });
     }
 
     const createdMembers = [];
@@ -308,9 +333,25 @@ router.post('/:id/invite-batch', async (req, res) => {
 router.delete('/:id/members/:userId', async (req, res) => {
   try {
     const { id, userId } = req.params;
+    const actorId = req.user!.id;
 
-    const workspace = await prisma.workspace.findUnique({ where: { id } });
-    if (workspace?.ownerId === userId) {
+    const workspace = await prisma.workspace.findUnique({
+      where: { id },
+      include: { members: true }
+    });
+    if (!workspace) {
+      return res.status(404).json({ error: 'Workspace not found' });
+    }
+
+    const canManage =
+      req.user!.role === 'ADMIN' ||
+      workspace.ownerId === actorId ||
+      workspace.members.some((m) => m.userId === actorId && (m.role === 'OWNER' || m.role === 'ADMIN'));
+    if (!canManage) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owners or admins can remove members' });
+    }
+
+    if (workspace.ownerId === userId) {
       return res.status(400).json({ error: 'Cannot remove workspace owner' });
     }
 
@@ -331,6 +372,17 @@ router.delete('/:id/members/:userId', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const actorId = req.user!.id;
+
+    const workspace = await prisma.workspace.findUnique({ where: { id } });
+    if (!workspace) {
+      return res.status(404).json({ error: 'Workspace not found' });
+    }
+
+    if (req.user!.role !== 'ADMIN' && workspace.ownerId !== actorId) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owner or global admin can delete a workspace' });
+    }
+
     await prisma.workspace.delete({ where: { id } });
     emitRealtime(req, 'workspace:deleted', { workspaceId: id });
     res.json({ success: true });

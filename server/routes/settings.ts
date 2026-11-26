@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { google } from 'googleapis';
+import { requireAuth, requireAdmin } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+router.use(requireAuth);
 
 // Get settings for current workspace / board
 router.get('/', async (req, res) => {
@@ -30,7 +33,7 @@ router.get('/', async (req, res) => {
 });
 
 // Update Google Drive Folder ID
-router.patch('/google-drive', async (req, res) => {
+router.patch('/google-drive', requireAdmin, async (req, res) => {
   try {
     const { googleDriveFolderId, workspaceId } = req.body;
 
@@ -60,7 +63,7 @@ router.patch('/google-drive', async (req, res) => {
 });
 
 // Test Google Drive Connection
-router.post('/google-drive/test', async (req, res) => {
+router.post('/google-drive/test', requireAdmin, async (req, res) => {
   try {
     const email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     const privateKey = process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n');

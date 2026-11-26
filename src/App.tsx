@@ -18,6 +18,7 @@ const SettingsModal = lazy(() => import('./components/settings/SettingsModal').t
 export const App: React.FC = () => {
   const currentUser = useAuthStore((s) => s.currentUser);
   const fetchUsers = useAuthStore((s) => s.fetchUsers);
+  const verifySession = useAuthStore((s) => s.verifySession);
   const loginWithSsoToken = useAuthStore((s) => s.loginWithSsoToken);
   const fetchWorkspaces = useWorkspaceStore((s) => s.fetchWorkspaces);
   const { viewMode, setViewMode } = useBoardStore();
@@ -32,23 +33,28 @@ export const App: React.FC = () => {
 
     if (ssoToken) {
       loginWithSsoToken(ssoToken).then((success) => {
+        // Remove token from address bar for security & cleanliness
+        const newUrl = window.location.pathname;
+        window.history.replaceState({}, document.title, newUrl);
+
         if (success) {
           console.log('[SSO Handshake] Successfully logged in via EFL Central SSO');
           const uid = useAuthStore.getState().currentUser?.id;
           if (uid) useBoardStore.getState().initLandingPreferences(uid);
+          fetchWorkspaces();
+          checkCardDeepLink();
         }
-        // Remove token from address bar for security & cleanliness
-        const newUrl = window.location.pathname;
-        window.history.replaceState({}, document.title, newUrl);
-        fetchWorkspaces();
-        checkCardDeepLink();
       });
-    } else {
-      const uid = useAuthStore.getState().currentUser?.id;
-      if (uid) useBoardStore.getState().initLandingPreferences(uid);
-      fetchUsers();
-      fetchWorkspaces();
-      checkCardDeepLink();
+    } else if (useAuthStore.getState().currentUser) {
+      verifySession().then((valid) => {
+        if (valid) {
+          const uid = useAuthStore.getState().currentUser?.id;
+          if (uid) useBoardStore.getState().initLandingPreferences(uid);
+          fetchUsers();
+          fetchWorkspaces();
+          checkCardDeepLink();
+        }
+      });
     }
 
     function checkCardDeepLink() {
@@ -70,7 +76,7 @@ export const App: React.FC = () => {
           .catch((err) => console.error('Failed to deep link card:', err));
       }
     }
-  }, [fetchUsers, fetchWorkspaces, loginWithSsoToken]);
+  }, [fetchUsers, fetchWorkspaces, loginWithSsoToken, verifySession]);
 
   // If user is not authenticated via SSO, display the SSO Login Gate
   if (!currentUser) {

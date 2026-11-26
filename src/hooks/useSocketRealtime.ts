@@ -8,10 +8,14 @@ export const useSocketRealtime = () => {
   const fetchBoard = useBoardStore((s) => s.fetchBoard);
   const fetchWorkspaces = useWorkspaceStore((s) => s.fetchWorkspaces);
   const fetchUsers = useAuthStore((s) => s.fetchUsers);
+  const currentUserId = useAuthStore((s) => s.currentUser?.id);
 
   useEffect(() => {
+    if (!currentUserId) return;
+
     const socket = io('/', {
-      transports: ['websocket', 'polling']
+      transports: ['websocket', 'polling'],
+      withCredentials: true
     });
 
     socket.on('connect', () => {
@@ -73,5 +77,5 @@ export const useSocketRealtime = () => {
     return () => {
       socket.disconnect();
     };
-  }, [fetchBoard, fetchWorkspaces, fetchUsers]);
+  }, [currentUserId, fetchBoard, fetchWorkspaces, fetchUsers]);
 };

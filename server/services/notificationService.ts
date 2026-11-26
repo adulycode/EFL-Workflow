@@ -561,7 +561,7 @@ export async function sendStakeholderNotifications({
 }: {
   cardId: string;
   actorUserId?: string;
-  type: 'COMMENT' | 'REPORT_TO_ASSIGNED' | 'FYI_ASSIGNED' | 'COLUMN_MOVED';
+  type: 'COMMENT' | 'REPORT_TO_ASSIGNED' | 'FYI_ASSIGNED' | 'COLUMN_MOVED' | 'BOARD_MOVED';
   comment?: { content: string; imageUrl?: string | null };
   actionSummary?: string;
   imageUrl?: string | null;

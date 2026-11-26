@@ -1,6 +1,9 @@
 import { Router } from 'express';
+import dns from 'dns/promises';
+import { requireAuth } from '../middleware/auth';
 
 const router = Router();
+router.use(requireAuth);
 
 interface LinkPreviewData {
   url: string;
@@ -19,23 +22,47 @@ const MAX_CACHE_SIZE = 1000;
 
 function isPrivateIp(hostname: string): boolean {
   if (!hostname) return true;
-  const h = hostname.toLowerCase().trim();
+  let h = hostname.toLowerCase().trim();
+  if (h.startsWith('[') && h.endsWith(']')) {
+    h = h.slice(1, -1);
+  }
   if (
     h === 'localhost' ||
     h === '127.0.0.1' ||
     h === '0.0.0.0' ||
     h === '::1' ||
+    h === '::' ||
     h === '169.254.169.254' || // Cloud metadata IP
     h.endsWith('.internal') ||
     h.endsWith('.local')
   ) {
     return true;
   }
-  // Check private IP ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+  // IPv6 private / link-local / ULA / IPv4-mapped private
+  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) return true;
+  if (h.startsWith('::ffff:')) {
+    const v4 = h.slice(7);
+    if (isPrivateIp(v4)) return true;
+  }
+  // Check private IPv4 ranges: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 0.0.0.0/8
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   return false;
+}
+
+async function assertPublicHost(hostname: string): Promise<boolean> {
+  if (isPrivateIp(hostname)) return false;
+  try {
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records || records.length === 0) return false;
+    return records.every((entry) => !isPrivateIp(entry.address));
+  } catch {
+    return false;
+  }
 }
 
 function extractMetaContent(html: string, propertyPattern: RegExp): string | null {
@@ -65,7 +92,7 @@ router.get('/link-preview', async (req, res) => {
       return res.status(400).json({ error: 'Invalid protocol' });
     }
 
-    if (isPrivateIp(parsedUrl.hostname)) {
+    if (!(await assertPublicHost(parsedUrl.hostname))) {
       return res.status(403).json({ error: 'Internal/private IPs not allowed' });
     }
 
@@ -140,25 +167,49 @@ router.get('/link-preview', async (req, res) => {
       }
     }
 
-    // Fetch HTML with strict 3.5s timeout and 64KB max buffer
+    // Fetch HTML with strict 3.5s timeout, 64KB max buffer, and safe manual redirect validation
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
 
     let html = '';
     try {
-      const response = await fetch(cleanUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 (compatible; EFLWorkflow/1.0)',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9,th;q=0.8'
+      let currentFetchUrl = cleanUrl;
+      let response: Response | null = null;
+      const fetchHeaders = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 (compatible; EFLWorkflow/1.0)',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9,th;q=0.8'
+      };
+
+      for (let redirects = 0; redirects <= 2; redirects++) {
+        response = await fetch(currentFetchUrl, {
+          signal: controller.signal,
+          redirect: 'manual',
+          headers: fetchHeaders
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (!location || redirects === 2) {
+            throw new Error(`Unsafe or excessive redirect (${response.status})`);
+          }
+          const nextUrl = new URL(location, currentFetchUrl);
+          if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+            throw new Error('Invalid redirect protocol');
+          }
+          if (!(await assertPublicHost(nextUrl.hostname))) {
+            throw new Error('Redirect to private/internal host blocked');
+          }
+          currentFetchUrl = nextUrl.toString();
+          continue;
         }
-      });
+        break;
+      }
 
       clearTimeout(timer);
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+      if (!response || !response.ok) {
+        throw new Error(`HTTP ${response?.status || 'Error'}`);
       }
 
       // Read only the first 64KB to conserve CPU and Memory

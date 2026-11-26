@@ -18,6 +18,7 @@ interface AuthState {
   openSettings: (tab?: 'profile' | 'notifications' | 'googledrive' | 'members' | 'labels') => void;
   closeSettings: () => void;
   fetchUsers: () => Promise<void>;
+  verifySession: () => Promise<boolean>;
   loginWithSsoToken: (token: string) => Promise<boolean>;
   logout: () => void;
   updateProfile: (data: Partial<User>) => Promise<boolean>;
@@ -87,6 +88,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       set({ isLoading: true });
       const res = await fetch('/api/users');
+      if (res.status === 401) {
+        get().logout();
+        set({ isLoading: false });
+        return;
+      }
       if (res.ok) {
         const users = await res.json();
         const existingUser = get().currentUser;
@@ -103,10 +109,33 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           users,
           isLoading: false
         });
+      } else {
+        set({ isLoading: false });
       }
     } catch (err) {
       console.error('Failed to fetch users:', err);
       set({ isLoading: false });
+    }
+  },
+
+  verifySession: async () => {
+    try {
+      const res = await fetch('/api/auth/me');
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.user) {
+          get().setCurrentUser(data.user);
+          return true;
+        }
+      }
+      if (res.status === 401) {
+        get().logout();
+        return false;
+      }
+      return false;
+    } catch (err) {
+      console.error('Failed to verify session:', err);
+      return false;
     }
   },
 
@@ -138,6 +167,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: () => {
+    fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     try {
       localStorage.removeItem('efl_sso_user');
       localStorage.removeItem('efl_sso_token');

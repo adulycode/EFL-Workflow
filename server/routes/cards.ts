@@ -13,9 +13,12 @@ import {
 } from '../services/googleDrive';
 import { notifyAgentOffice } from '../services/agentOfficeSync';
 import { sendNotification } from '../services/notificationService';
+import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+router.use(requireAuth);
 
 const emitRealtime = (req: any, event: string, data: any) => {
   const io = req.app.get('io');
@@ -73,7 +76,8 @@ async function getCardContext(cardId: string): Promise<{
 // Create Card
 router.post('/', async (req, res) => {
   try {
-    const { columnId, title, description, priority, dueDate, coverColor, coverImage, icon, coverBanner, userId, assigneeIds, labelIds } = req.body;
+    const { columnId, title, description, priority, dueDate, coverColor, coverImage, icon, coverBanner, assigneeIds, labelIds } = req.body;
+    const actorId = req.user!.id;
 
     let finalCoverImage = coverImage || null;
     if (coverImage && typeof coverImage === 'string' && coverImage.startsWith('data:')) {
@@ -98,7 +102,7 @@ router.post('/', async (req, res) => {
     // Auto-assign the creator by default if no assignees specified
     const effectiveAssigneeIds = (assigneeIds && assigneeIds.length > 0)
       ? assigneeIds
-      : (userId ? [userId] : []);
+      : [actorId];
 
     const card = await prisma.card.create({
       data: {
@@ -111,7 +115,7 @@ router.post('/', async (req, res) => {
         coverImage: finalCoverImage,
         icon: icon || '📝',
         coverBanner: coverBanner || null,
-        createdById: userId,
+        createdById: actorId,
         position,
         assignees: effectiveAssigneeIds.length > 0 ? {
           create: effectiveAssigneeIds.map((uid: string) => ({ userId: uid, type: 'ASSIGNEE' }))
@@ -129,16 +133,14 @@ router.post('/', async (req, res) => {
       }
     });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: card.id,
-          userId,
-          actionType: 'CREATED_CARD',
-          details: { title: card.title }
-        }
-      });
-    }
+    await prisma.activityLog.create({
+      data: {
+        cardId: card.id,
+        userId: actorId,
+        actionType: 'CREATED_CARD',
+        details: { title: card.title }
+      }
+    });
 
     try {
       notifyAgentOffice({
@@ -152,7 +154,7 @@ router.post('/', async (req, res) => {
 
     if (card.assignees && card.assignees.length > 0) {
       for (const a of card.assignees) {
-        if (a.user.id !== userId) {
+        if (a.user.id !== actorId) {
           sendNotification({
             userId: a.user.id,
             email: a.user.email,
@@ -179,7 +181,8 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, description, priority, dueDate, coverColor, coverImage, icon, coverBanner, userId, assigneeIds, assigneesData, labelIds } = req.body;
+    const { title, description, priority, dueDate, coverColor, coverImage, icon, coverBanner, assigneeIds, assigneesData, labelIds, expectedUpdatedAt } = req.body;
+    const actorId = req.user!.id;
 
     const existingCard = await prisma.card.findUnique({
       where: { id },
@@ -188,57 +191,43 @@ router.patch('/:id', async (req, res) => {
 
     if (!existingCard) return res.status(404).json({ error: 'Card not found' });
 
-    // Handle Stakeholders (Assignees, Report To, FYI)
-    if (assigneesData !== undefined || assigneeIds !== undefined) {
-      await prisma.cardAssignee.deleteMany({ where: { cardId: id } });
-
-      let recordsToCreate: Array<{ cardId: string; userId: string; type: string }> = [];
-
-      if (Array.isArray(assigneesData)) {
-        recordsToCreate = assigneesData.map((item: any) => ({
-          cardId: id,
-          userId: typeof item === 'string' ? item : item.userId,
-          type: typeof item === 'object' && item.type ? item.type : 'ASSIGNEE'
-        }));
-      } else if (Array.isArray(assigneeIds)) {
-        recordsToCreate = assigneeIds.map((uid: string) => ({
-          cardId: id,
-          userId: uid,
-          type: 'ASSIGNEE'
-        }));
-      }
-
-      if (recordsToCreate.length > 0) {
-        await prisma.cardAssignee.createMany({
-          data: recordsToCreate
+    // Optimistic locking check to prevent concurrent title/description overwrites
+    if (expectedUpdatedAt && (title !== undefined || description !== undefined)) {
+      const serverTs = existingCard.updatedAt.toISOString();
+      if (serverTs !== String(expectedUpdatedAt)) {
+        return res.status(409).json({
+          error: 'การ์ดนี้ถูกแก้ไขโดยผู้อื่น กรุณารีเฟรชก่อนบันทึกเพื่อป้องกันข้อมูลทับกัน'
         });
+      }
+    }
 
-        // Trigger notifications for new stakeholders
-        const { sendStakeholderNotifications } = await import('../services/notificationService');
-        for (const item of recordsToCreate) {
-          const wasAlreadyAssigned = existingCard.assignees.some(
-            (a) => a.userId === item.userId && a.type === item.type
-          );
-          if (!wasAlreadyAssigned && item.userId !== userId) {
-            sendStakeholderNotifications({
-              cardId: id,
-              actorUserId: userId,
-              type: item.type === 'REPORT_TO' ? 'REPORT_TO_ASSIGNED' : item.type === 'FYI' ? 'FYI_ASSIGNED' : 'COLUMN_MOVED',
-              actionSummary: `คุณได้รับมอบหมายในงาน "${title || existingCard.title}"`
-            });
-          }
+    // Prepare deduplicated Stakeholders (Assignees, Report To, FYI)
+    let recordsToCreate: Array<{ cardId: string; userId: string; type: string }> | null = null;
+    if (assigneesData !== undefined || assigneeIds !== undefined) {
+      const rawList: Array<{ cardId: string; userId: string; type: string }> = [];
+      if (Array.isArray(assigneesData)) {
+        for (const item of assigneesData) {
+          const uid = typeof item === 'string' ? item : item?.userId;
+          const type = typeof item === 'object' && item?.type ? item.type : 'ASSIGNEE';
+          if (uid) rawList.push({ cardId: id, userId: uid, type });
+        }
+      } else if (Array.isArray(assigneeIds)) {
+        for (const uid of assigneeIds) {
+          if (uid) rawList.push({ cardId: id, userId: uid, type: 'ASSIGNEE' });
         }
       }
+      const seen = new Set<string>();
+      recordsToCreate = rawList.filter((r) => {
+        const key = `${r.userId}:${r.type}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
     }
 
-    if (labelIds !== undefined) {
-      await prisma.cardLabel.deleteMany({ where: { cardId: id } });
-      if (labelIds.length > 0) {
-        await prisma.cardLabel.createMany({
-          data: labelIds.map((lid: string) => ({ cardId: id, labelId: lid }))
-        });
-      }
-    }
+    const dedupedLabelIds: string[] | null = Array.isArray(labelIds)
+      ? Array.from(new Set(labelIds.filter((lid: any) => typeof lid === 'string' && lid.length > 0)))
+      : null;
 
     let finalCoverImage = coverImage !== undefined ? coverImage : undefined;
     let newDriveFolderId = existingCard.googleDriveFolderId;
@@ -284,38 +273,72 @@ router.patch('/:id', async (req, res) => {
       }
     }
 
-    const updated = await prisma.card.update({
-      where: { id },
-      data: {
-        title,
-        description,
-        priority: priority ? (priority as Priority) : undefined,
-        dueDate: dueDate !== undefined ? (dueDate ? new Date(dueDate) : null) : undefined,
-        coverColor: coverColor !== undefined ? coverColor : undefined,
-        coverImage: finalCoverImage,
-        icon: icon !== undefined ? icon : undefined,
-        coverBanner: coverBanner !== undefined ? coverBanner : undefined,
-        googleDriveFolderId: newDriveFolderId || undefined
-      },
-      include: {
-        assignees: { include: { user: true } },
-        labels: { include: { label: true } },
-        checklists: { include: { items: true } },
-        attachments: true,
-        _count: { select: { comments: true, attachments: true } }
+    const updated = await prisma.$transaction(async (tx) => {
+      if (recordsToCreate !== null) {
+        await tx.cardAssignee.deleteMany({ where: { cardId: id } });
+        if (recordsToCreate.length > 0) {
+          await tx.cardAssignee.createMany({ data: recordsToCreate });
+        }
       }
-    });
 
-    if (userId) {
-      await prisma.activityLog.create({
+      if (dedupedLabelIds !== null) {
+        await tx.cardLabel.deleteMany({ where: { cardId: id } });
+        if (dedupedLabelIds.length > 0) {
+          await tx.cardLabel.createMany({
+            data: dedupedLabelIds.map((lid: string) => ({ cardId: id, labelId: lid }))
+          });
+        }
+      }
+
+      return tx.card.update({
+        where: { id },
         data: {
-          cardId: id,
-          userId,
-          actionType: 'UPDATED_CARD',
-          details: { title: updated.title }
+          title,
+          description,
+          priority: priority ? (priority as Priority) : undefined,
+          dueDate: dueDate !== undefined ? (dueDate ? new Date(dueDate) : null) : undefined,
+          coverColor: coverColor !== undefined ? coverColor : undefined,
+          coverImage: finalCoverImage,
+          icon: icon !== undefined ? icon : undefined,
+          coverBanner: coverBanner !== undefined ? coverBanner : undefined,
+          googleDriveFolderId: newDriveFolderId || undefined
+        },
+        include: {
+          assignees: { include: { user: true } },
+          labels: { include: { label: true } },
+          checklists: { include: { items: true } },
+          attachments: true,
+          _count: { select: { comments: true, attachments: true } }
         }
       });
+    });
+
+    // Trigger notifications for newly added stakeholders after transaction commits
+    if (recordsToCreate && recordsToCreate.length > 0) {
+      const { sendStakeholderNotifications } = await import('../services/notificationService');
+      for (const item of recordsToCreate) {
+        const wasAlreadyAssigned = existingCard.assignees.some(
+          (a) => a.userId === item.userId && a.type === item.type
+        );
+        if (!wasAlreadyAssigned && item.userId !== actorId) {
+          sendStakeholderNotifications({
+            cardId: id,
+            actorUserId: actorId,
+            type: item.type === 'REPORT_TO' ? 'REPORT_TO_ASSIGNED' : item.type === 'FYI' ? 'FYI_ASSIGNED' : 'COLUMN_MOVED',
+            actionSummary: `คุณได้รับมอบหมายในงาน "${title || existingCard.title}"`
+          });
+        }
+      }
     }
+
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: 'UPDATED_CARD',
+        details: { title: updated.title }
+      }
+    });
 
     emitRealtime(req, 'card:updated', updated);
     res.json(updated);
@@ -328,7 +351,8 @@ router.patch('/:id', async (req, res) => {
 router.post('/:id/archive', async (req, res) => {
   try {
     const { id } = req.params;
-    const { isArchived, userId } = req.body;
+    const { isArchived } = req.body;
+    const actorId = req.user!.id;
 
     const targetStatus = isArchived !== undefined ? Boolean(isArchived) : true;
     const ctx = await getCardContext(id);
@@ -366,16 +390,14 @@ router.post('/:id/archive', async (req, res) => {
       }
     });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: id,
-          userId,
-          actionType: targetStatus ? 'ARCHIVED_CARD' : 'RESTORED_CARD',
-          details: { title: updated.title }
-        }
-      });
-    }
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: targetStatus ? 'ARCHIVED_CARD' : 'RESTORED_CARD',
+        details: { title: updated.title }
+      }
+    });
 
     emitRealtime(req, 'card:archived', { cardId: id, isArchived: targetStatus, updated });
     res.json(updated);
@@ -388,7 +410,8 @@ router.post('/:id/archive', async (req, res) => {
 router.post('/:id/move', async (req, res) => {
   try {
     const { id } = req.params;
-    const { columnId, position, userId } = req.body;
+    const { columnId, position } = req.body;
+    const actorId = req.user!.id;
 
     const oldCard = await prisma.card.findUnique({
       where: { id },
@@ -406,32 +429,29 @@ router.post('/:id/move', async (req, res) => {
 
     if (!oldCard) return res.status(404).json({ error: 'Card not found' });
 
-    // Option 1 Security: Staff can only move cards they created or are assigned to; Admins/Owners can move any card
-    if (userId) {
-      const user = await prisma.user.findUnique({ where: { id: userId } });
-      const isAdmin = user?.role === 'ADMIN';
-      const isOwner = oldCard.column.board.workspace.ownerId === userId;
-      let isCreator = oldCard.createdById === userId;
+    // Option 1 Security: ALWAYS enforce permission from verified session user
+    const isAdmin = req.user!.role === 'ADMIN';
+    const isOwner = oldCard.column.board.workspace.ownerId === actorId;
+    let isCreator = oldCard.createdById === actorId;
 
-      // Fallback for legacy cards where createdById is NULL: check first activity log or allow workspace members
-      if (!isCreator && !oldCard.createdById) {
-        const firstActivity = await prisma.activityLog.findFirst({
-          where: { cardId: oldCard.id },
-          orderBy: { createdAt: 'asc' }
-        });
-        if (firstActivity && firstActivity.userId === userId) {
-          isCreator = true;
-          prisma.card.update({ where: { id: oldCard.id }, data: { createdById: userId } }).catch(() => {});
-        }
+    // Fallback for legacy cards where createdById is NULL: check first activity log
+    if (!isCreator && !oldCard.createdById) {
+      const firstActivity = await prisma.activityLog.findFirst({
+        where: { cardId: oldCard.id },
+        orderBy: { createdAt: 'asc' }
+      });
+      if (firstActivity && firstActivity.userId === actorId) {
+        isCreator = true;
+        prisma.card.update({ where: { id: oldCard.id }, data: { createdById: actorId } }).catch(() => {});
       }
+    }
 
-      const isAssigned = oldCard.assignees.some((a) => a.userId === userId);
+    const isAssigned = oldCard.assignees.some((a) => a.userId === actorId);
 
-      if (!isAdmin && !isOwner && !isCreator && !isAssigned) {
-        return res.status(403).json({
-          error: 'คุณไม่มีสิทธิ์ย้ายการ์ดนี้ (สามารถย้ายได้เฉพาะการ์ดที่ตนเองสร้างหรือได้รับมอบหมายเท่านั้น)'
-        });
-      }
+    if (!isAdmin && !isOwner && !isCreator && !isAssigned) {
+      return res.status(403).json({
+        error: 'คุณไม่มีสิทธิ์ย้ายการ์ดนี้ (สามารถย้ายได้เฉพาะการ์ดที่ตนเองสร้างหรือได้รับมอบหมายเท่านั้น)'
+      });
     }
 
     const targetColumn = await prisma.column.findUnique({
@@ -458,51 +478,73 @@ router.post('/:id/move', async (req, res) => {
       }
     });
 
+    // Re-index column card positions if gaps become too narrow to preserve exact sort order
+    try {
+      const colCards = await prisma.card.findMany({
+        where: { columnId, isArchived: false },
+        orderBy: [{ position: 'asc' }, { updatedAt: 'asc' }],
+        select: { id: true, position: true }
+      });
+      let needsReindex = false;
+      for (let i = 1; i < colCards.length; i++) {
+        if (Math.abs(colCards[i].position - colCards[i - 1].position) < 0.001) {
+          needsReindex = true;
+          break;
+        }
+      }
+      if (needsReindex) {
+        await prisma.$transaction(
+          colCards.map((c, idx) =>
+            prisma.card.update({
+              where: { id: c.id },
+              data: { position: (idx + 1) * 1000 }
+            })
+          )
+        );
+      }
+    } catch (reindexErr) {
+      console.warn('[MoveCard Reindex Warning]:', reindexErr);
+    }
+
     if (isColumnChanged && targetColumn) {
       const { sendStakeholderNotifications } = await import('../services/notificationService');
 
       if (isCrossBoard) {
-        // Cross-board or cross-workspace move
-        if (userId) {
-          await prisma.activityLog.create({
-            data: {
-              cardId: id,
-              userId,
-              actionType: 'MOVED_BOARD',
-              details: {
-                fromBoard: oldCard.column.board.title,
-                toBoard: targetColumn.board.title,
-                fromColumn: oldCard.column.title,
-                toColumn: targetColumn.title,
-                fromWorkspace: oldCard.column.board.workspace.name,
-                toWorkspace: targetColumn.board.workspace.name
-              }
+        await prisma.activityLog.create({
+          data: {
+            cardId: id,
+            userId: actorId,
+            actionType: 'MOVED_BOARD',
+            details: {
+              fromBoard: oldCard.column.board.title,
+              toBoard: targetColumn.board.title,
+              fromColumn: oldCard.column.title,
+              toColumn: targetColumn.title,
+              fromWorkspace: oldCard.column.board.workspace.name,
+              toWorkspace: targetColumn.board.workspace.name
             }
-          });
-        }
+          }
+        });
 
         const actionSummary = `📦 ย้ายการ์ดงานจากบอร์ด [${oldCard.column.board.title}] ไปยังบอร์ด [${targetColumn.board.title}] (คอลัมน์ [${targetColumn.title}])`;
         sendStakeholderNotifications({
           cardId: id,
-          actorUserId: userId,
+          actorUserId: actorId,
           type: 'BOARD_MOVED',
           actionSummary
         });
       } else {
-        // Normal column move within the same board
-        if (userId) {
-          await prisma.activityLog.create({
-            data: {
-              cardId: id,
-              userId,
-              actionType: 'MOVED_COLUMN',
-              details: {
-                fromColumn: oldCard.column.title,
-                toColumn: targetColumn.title
-              }
+        await prisma.activityLog.create({
+          data: {
+            cardId: id,
+            userId: actorId,
+            actionType: 'MOVED_COLUMN',
+            details: {
+              fromColumn: oldCard.column.title,
+              toColumn: targetColumn.title
             }
-          });
-        }
+          }
+        });
 
         const isDone = /done|เสร็จ|complete|finish|success/i.test(targetColumn.title);
         const isReview = /review|ตรวจ|อนุมัติ|approve/i.test(targetColumn.title);
@@ -515,7 +557,7 @@ router.post('/:id/move', async (req, res) => {
 
         sendStakeholderNotifications({
           cardId: id,
-          actorUserId: userId,
+          actorUserId: actorId,
           type: 'COLUMN_MOVED',
           actionSummary
         });
@@ -532,7 +574,8 @@ router.post('/:id/move', async (req, res) => {
 // Batch Move Cards
 router.post('/batch-move', async (req, res) => {
   try {
-    const { cardIds, columnId, position, userId } = req.body;
+    const { cardIds, columnId, position } = req.body;
+    const actorId = req.user!.id;
 
     if (!Array.isArray(cardIds) || cardIds.length === 0 || !columnId) {
       return res.status(400).json({ error: 'cardIds and columnId are required' });
@@ -551,11 +594,7 @@ router.post('/batch-move', async (req, res) => {
       return res.status(404).json({ error: 'Target column not found' });
     }
 
-    let user = null;
-    if (userId) {
-      user = await prisma.user.findUnique({ where: { id: userId } });
-    }
-    const isAdmin = user?.role === 'ADMIN';
+    const isAdmin = req.user!.role === 'ADMIN';
 
     const cards = await prisma.card.findMany({
       where: { id: { in: cardIds } },
@@ -571,33 +610,44 @@ router.post('/batch-move', async (req, res) => {
       }
     });
 
+    // Query current min/max position in targetColumn to avoid duplicate positions
+    const posAgg = await prisma.card.aggregate({
+      where: { columnId, isArchived: false },
+      _min: { position: true },
+      _max: { position: true }
+    });
+    const minPos = posAgg._min.position ?? 1000;
+    const maxPos = posAgg._max.position ?? 0;
+
     let movedCount = 0;
     const { sendStakeholderNotifications } = await import('../services/notificationService');
 
     for (const card of cards) {
-      const isOwner = card.column.board.workspace.ownerId === userId;
-      let isCreator = card.createdById === userId;
+      const isOwner = card.column.board.workspace.ownerId === actorId;
+      let isCreator = card.createdById === actorId;
 
-      // Fallback for legacy cards where createdById is NULL
-      if (!isCreator && !card.createdById && userId) {
+      if (!isCreator && !card.createdById) {
         const firstActivity = await prisma.activityLog.findFirst({
           where: { cardId: card.id },
           orderBy: { createdAt: 'asc' }
         });
-        if (firstActivity && firstActivity.userId === userId) {
+        if (firstActivity && firstActivity.userId === actorId) {
           isCreator = true;
-          prisma.card.update({ where: { id: card.id }, data: { createdById: userId } }).catch(() => {});
+          prisma.card.update({ where: { id: card.id }, data: { createdById: actorId } }).catch(() => {});
         }
       }
 
-      const isAssigned = card.assignees.some((a) => a.userId === userId);
+      const isAssigned = card.assignees.some((a) => a.userId === actorId);
 
       if (!isAdmin && !isOwner && !isCreator && !isAssigned) {
         continue;
       }
 
       const isCrossBoard = card.column.boardId !== targetColumn.boardId;
-      const cardPosition = position === 'top' ? 100 : 999999 + movedCount * 10;
+      const cardPosition =
+        position === 'top'
+          ? minPos - (cards.length - movedCount) * 100
+          : maxPos + (movedCount + 1) * 1000;
 
       await prisma.card.update({
         where: { id: card.id },
@@ -607,44 +657,40 @@ router.post('/batch-move', async (req, res) => {
       movedCount++;
 
       if (isCrossBoard) {
-        if (userId) {
-          await prisma.activityLog.create({
-            data: {
-              cardId: card.id,
-              userId,
-              actionType: 'MOVED_BOARD',
-              details: {
-                fromBoard: card.column.board.title,
-                toBoard: targetColumn.board.title,
-                fromColumn: card.column.title,
-                toColumn: targetColumn.title,
-                fromWorkspace: card.column.board.workspace.name,
-                toWorkspace: targetColumn.board.workspace.name
-              }
+        await prisma.activityLog.create({
+          data: {
+            cardId: card.id,
+            userId: actorId,
+            actionType: 'MOVED_BOARD',
+            details: {
+              fromBoard: card.column.board.title,
+              toBoard: targetColumn.board.title,
+              fromColumn: card.column.title,
+              toColumn: targetColumn.title,
+              fromWorkspace: card.column.board.workspace.name,
+              toWorkspace: targetColumn.board.workspace.name
             }
-          });
-        }
+          }
+        });
 
         sendStakeholderNotifications({
           cardId: card.id,
-          actorUserId: userId,
+          actorUserId: actorId,
           type: 'BOARD_MOVED',
           actionSummary: `📦 ย้ายการ์ดงานเป็นชุดจากบอร์ด [${card.column.board.title}] ไปยังบอร์ด [${targetColumn.board.title}] (คอลัมน์ [${targetColumn.title}])`
         });
       } else if (card.columnId !== columnId) {
-        if (userId) {
-          await prisma.activityLog.create({
-            data: {
-              cardId: card.id,
-              userId,
-              actionType: 'MOVED_COLUMN',
-              details: {
-                fromColumn: card.column.title,
-                toColumn: targetColumn.title
-              }
+        await prisma.activityLog.create({
+          data: {
+            cardId: card.id,
+            userId: actorId,
+            actionType: 'MOVED_COLUMN',
+            details: {
+              fromColumn: card.column.title,
+              toColumn: targetColumn.title
             }
-          });
-        }
+          }
+        });
       }
     }
 
@@ -665,7 +711,7 @@ router.post('/batch-move', async (req, res) => {
 // Batch Archive Cards
 router.post('/batch-archive', async (req, res) => {
   try {
-    const { cardIds, userId } = req.body;
+    const { cardIds } = req.body;
     if (!Array.isArray(cardIds) || cardIds.length === 0) {
       return res.status(400).json({ error: 'cardIds are required' });
     }
@@ -699,10 +745,39 @@ router.post('/batch-archive', async (req, res) => {
   }
 });
 
-// Delete Card
+// Delete Card (Admin, Workspace Owner, Card Creator, or Assignee only)
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const actorId = req.user!.id;
+
+    const existing = await prisma.card.findUnique({
+      where: { id },
+      include: {
+        column: {
+          include: {
+            board: { include: { workspace: true } }
+          }
+        },
+        assignees: true
+      }
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Card not found' });
+    }
+
+    const isAdmin = req.user!.role === 'ADMIN';
+    const isOwner = existing.column.board.workspace.ownerId === actorId;
+    const isCreator = existing.createdById === actorId;
+    const isAssigned = existing.assignees.some((a) => a.userId === actorId);
+
+    if (!isAdmin && !isOwner && !isCreator && !isAssigned) {
+      return res.status(403).json({
+        error: 'คุณไม่มีสิทธิ์ลบการ์ดนี้ (ลบได้เฉพาะผู้สร้าง ผู้รับผิดชอบ เจ้าของ Workspace หรือ Admin เท่านั้น)'
+      });
+    }
+
     const ctx = await getCardContext(id);
 
     // Auto-rename Google Drive & local folder to 🗑️ [Deleted] so team knows it was removed
@@ -777,19 +852,10 @@ router.get('/:id/details', async (req, res) => {
 router.post('/:id/comments', async (req, res) => {
   try {
     const { id } = req.params;
-    const { userId, content, imageUrl, imageUrls } = req.body;
+    const { content, imageUrl, imageUrls } = req.body;
+    const finalUserId = req.user!.id;
 
     const ctx = await getCardContext(id);
-
-    let finalUserId = userId;
-    if (!finalUserId) {
-      const firstUser = await prisma.user.findFirst();
-      finalUserId = firstUser?.id;
-    }
-
-    if (!finalUserId) {
-      return res.status(400).json({ error: 'Valid user is required to post comment' });
-    }
 
     // Collect images (support both imageUrl single string and imageUrls array, max 5)
     const rawImages: string[] = Array.isArray(imageUrls) && imageUrls.length > 0
@@ -916,7 +982,8 @@ router.post('/:id/comments', async (req, res) => {
 router.patch('/:id/comments/:commentId', async (req, res) => {
   try {
     const { id, commentId } = req.params;
-    const { content, userId, imageUrls, imageUrl } = req.body;
+    const { content, imageUrls, imageUrl } = req.body;
+    const actorId = req.user!.id;
 
     const ctx = await getCardContext(id);
 
@@ -936,14 +1003,11 @@ router.patch('/:id/comments/:commentId', async (req, res) => {
       return res.status(404).json({ error: 'Comment not found' });
     }
 
-    if (userId) {
-      const requester = await prisma.user.findUnique({ where: { id: userId } });
-      const isOwner = existingComment.userId === userId;
-      const isAdmin = requester?.role === 'ADMIN';
+    const isOwner = existingComment.userId === actorId;
+    const isAdmin = req.user!.role === 'ADMIN';
 
-      if (!isOwner && !isAdmin) {
-        return res.status(403).json({ error: 'You do not have permission to edit this comment' });
-      }
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({ error: 'You do not have permission to edit this comment' });
     }
 
     const updateData: any = {
@@ -1040,19 +1104,17 @@ router.patch('/:id/comments/:commentId', async (req, res) => {
       include: { user: true }
     });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: id,
-          userId,
-          actionType: 'EDITED_COMMENT',
-          details: {
-            preview: (content || '').slice(0, 50),
-            hasImage: !!updated.imageUrl
-          }
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: 'EDITED_COMMENT',
+        details: {
+          preview: (content || '').slice(0, 50),
+          hasImage: !!updated.imageUrl
         }
-      });
-    }
+      }
+    });
 
     emitRealtime(req, 'comment:updated', { cardId: id, comment: updated });
     res.json(updated);
@@ -1065,7 +1127,7 @@ router.patch('/:id/comments/:commentId', async (req, res) => {
 router.delete('/:id/comments/:commentId', async (req, res) => {
   try {
     const { id, commentId } = req.params;
-    const { userId } = (req.query as { userId?: string }) || (req.body as { userId?: string }) || {};
+    const actorId = req.user!.id;
 
     const existingComment = await prisma.comment.findUnique({
       where: { id: commentId },
@@ -1076,28 +1138,23 @@ router.delete('/:id/comments/:commentId', async (req, res) => {
       return res.status(404).json({ error: 'Comment not found' });
     }
 
-    if (userId) {
-      const requester = await prisma.user.findUnique({ where: { id: userId } });
-      const isOwner = existingComment.userId === userId;
-      const isAdmin = requester?.role === 'ADMIN';
+    const isOwner = existingComment.userId === actorId;
+    const isAdmin = req.user!.role === 'ADMIN';
 
-      if (!isOwner && !isAdmin) {
-        return res.status(403).json({ error: 'You do not have permission to delete this comment' });
-      }
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({ error: 'You do not have permission to delete this comment' });
     }
 
     await prisma.comment.delete({ where: { id: commentId } });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: id,
-          userId,
-          actionType: 'DELETED_COMMENT',
-          details: { preview: (existingComment.content || '').slice(0, 50) }
-        }
-      });
-    }
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: 'DELETED_COMMENT',
+        details: { preview: (existingComment.content || '').slice(0, 50) }
+      }
+    });
 
     emitRealtime(req, 'comment:deleted', { cardId: id, commentId });
     res.json({ success: true, commentId });
@@ -1147,13 +1204,17 @@ router.get('/:id/drive-folder', async (req, res) => {
 router.post('/:id/attachments', async (req, res) => {
   try {
     const { id } = req.params;
-    const { fileName, fileUrl, fileType, fileSize, userId } = req.body;
+    const { fileName, fileUrl, fileType, fileSize } = req.body;
+    const actorId = req.user!.id;
 
     if (!fileName || !fileUrl) {
       return res.status(400).json({ error: 'fileName and fileUrl are required' });
     }
 
-    const dangerousExtensions = ['.exe', '.bat', '.cmd', '.ps1', '.vbs', '.sh', '.msi', '.dll', '.scr'];
+    const dangerousExtensions = [
+      '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.sh', '.msi', '.dll', '.scr',
+      '.html', '.htm', '.svg', '.js', '.mjs', '.cjs', '.php', '.jsp', '.asp', '.aspx'
+    ];
     const fileExt = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')).toLowerCase() : '';
     if (dangerousExtensions.includes(fileExt)) {
       return res.status(400).json({ error: 'ไม่อนุญาตให้อัปโหลดไฟล์ประเภทนี้ เพื่อความปลอดภัยของระบบ' });
@@ -1202,16 +1263,14 @@ router.post('/:id/attachments', async (req, res) => {
       }
     });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: id,
-          userId,
-          actionType: 'ADDED_ATTACHMENT',
-          details: { fileName: attachment.fileName, isGoogleDrive: finalFileUrl.includes('drive.google.com') }
-        }
-      });
-    }
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: 'ADDED_ATTACHMENT',
+        details: { fileName: attachment.fileName, isGoogleDrive: finalFileUrl.includes('drive.google.com') }
+      }
+    });
 
     emitRealtime(req, 'attachment:created', { cardId: id, attachment });
     res.json(attachment);
@@ -1246,15 +1305,18 @@ const serveAttachment = async (req: any, res: any, isDownload: boolean) => {
       return res.status(404).json({ error: 'Attachment not found' });
     }
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
     if (attachment.fileUrl.startsWith('data:')) {
       const matches = attachment.fileUrl.match(/^data:([A-Za-z-+\/0-9.]+);base64,(.+)$/);
       if (matches && matches.length === 3) {
         const mime = matches[1];
         const buffer = Buffer.from(matches[2], 'base64');
+        const forceAttachment = isDownload || /html|svg|javascript/i.test(mime);
         res.setHeader('Content-Type', mime);
         res.setHeader(
           'Content-Disposition',
-          `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(attachment.fileName)}"`
+          `${forceAttachment ? 'attachment' : 'inline'}; filename="${encodeURIComponent(attachment.fileName)}"`
         );
         return res.send(buffer);
       }
@@ -1265,20 +1327,30 @@ const serveAttachment = async (req: any, res: any, isDownload: boolean) => {
     if (driveFileId) {
       const fileData = await getDriveFileStream(driveFileId);
       if (fileData) {
-        res.setHeader('Content-Type', fileData.mimeType || attachment.fileType || 'application/octet-stream');
+        const mime = fileData.mimeType || attachment.fileType || 'application/octet-stream';
+        const forceAttachment = isDownload || /html|svg|javascript/i.test(mime);
+        res.setHeader('Content-Type', mime);
         if (fileData.size) {
           res.setHeader('Content-Length', fileData.size);
         }
         res.setHeader(
           'Content-Disposition',
-          `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(attachment.fileName || fileData.name)}"`
+          `${forceAttachment ? 'attachment' : 'inline'}; filename="${encodeURIComponent(attachment.fileName || fileData.name)}"`
         );
         res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
         return fileData.stream.pipe(res);
       }
     }
 
-    return res.redirect(attachment.fileUrl);
+    if (
+      attachment.fileUrl.startsWith('https://') ||
+      attachment.fileUrl.startsWith('http://') ||
+      attachment.fileUrl.startsWith('/uploads/')
+    ) {
+      return res.redirect(attachment.fileUrl);
+    }
+
+    return res.status(400).json({ error: 'Invalid attachment URL' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1294,7 +1366,8 @@ router.get('/attachments/:attachmentId/download', (req, res) => serveAttachment(
 router.post('/:id/checklists', async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, userId } = req.body;
+    const { title } = req.body;
+    const actorId = req.user!.id;
 
     const checklist = await prisma.checklist.create({
       data: {
@@ -1304,16 +1377,14 @@ router.post('/:id/checklists', async (req, res) => {
       include: { items: true }
     });
 
-    if (userId) {
-      await prisma.activityLog.create({
-        data: {
-          cardId: id,
-          userId,
-          actionType: 'ADDED_CHECKLIST',
-          details: { title: checklist.title }
-        }
-      });
-    }
+    await prisma.activityLog.create({
+      data: {
+        cardId: id,
+        userId: actorId,
+        actionType: 'ADDED_CHECKLIST',
+        details: { title: checklist.title }
+      }
+    });
 
     emitRealtime(req, 'checklist:created', { cardId: id, checklist });
     res.json(checklist);

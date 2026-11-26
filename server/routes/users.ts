@@ -1,8 +1,108 @@
 import { Router } from 'express';
 import { PrismaClient, Role } from '@prisma/client';
+import { requireAuth, requireAdmin, invalidateUserCache } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+// Central SSO Universal Webhook (Real-Time Push from SSO on user create/edit/delete/disable)
+// Authenticated via SSO Shared Secret (mounted before requireAuth)
+router.post('/sso-sync', async (req, res) => {
+  try {
+    const { secretKey, event, user, users, userId, id, email } = req.body;
+    const { SSO_CONFIG, upsertUserFromSsoData, pullAllUsersFromSSO, reconcileDeletedSsoUsers } = await import('../services/ssoService');
+
+    // Verify Shared Secret Key (MANDATORY)
+    const authHeader = req.headers['x-sso-secret'] || req.headers['authorization'];
+    const passedSecret = secretKey || authHeader?.toString().replace('Bearer ', '');
+
+    if (!passedSecret || passedSecret !== SSO_CONFIG.sharedSecret) {
+      return res.status(401).json({ error: 'Unauthorized secret key' });
+    }
+
+    const io = req.app.get('io');
+
+    // 1. Explicit user deletion event
+    const isDeleteEvent = event === 'USER_DELETED' || event === 'user.deleted' || event === 'DELETE_USER' || user?.deleted === true;
+    if (isDeleteEvent) {
+      const targetEmail = (email || user?.email)?.toLowerCase()?.trim();
+      const targetId = userId || id || user?.id || user?.userId || user?.ssoUserId;
+
+      const existing = await prisma.user.findFirst({
+        where: {
+          OR: [
+            ...(targetId ? [{ ssoUserId: targetId }, { id: targetId }] : []),
+            ...(targetEmail ? [{ email: targetEmail }] : [])
+          ]
+        }
+      });
+
+      if (existing) {
+        // Keep historical card assignees intact; only deactivate user
+        await prisma.user.update({
+          where: { id: existing.id },
+          data: { isActive: false }
+        });
+        invalidateUserCache(existing.id);
+        console.log(`[SSO Webhook] 🔒 Deactivated user upon SSO delete event: ${existing.name} (${existing.email})`);
+
+        const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
+        if (io) {
+          io.emit('users:synced', allUsers);
+        }
+        return res.json({ success: true, deleted: true, user: existing });
+      }
+    }
+
+    // 2. Batch user sync (with full reconciliation)
+    if (Array.isArray(users) && users.length > 0) {
+      const syncedList = [];
+      for (const u of users) {
+        const synced = await upsertUserFromSsoData(u);
+        if (synced) syncedList.push(synced);
+      }
+      const deletedIds = await reconcileDeletedSsoUsers(users);
+      invalidateUserCache();
+      const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
+
+      if (io) {
+        io.emit('users:synced', allUsers);
+        if (deletedIds.length > 0) {
+          io.emit('card:updated', {});
+        }
+      }
+      return res.json({ success: true, count: syncedList.length, deletedCount: deletedIds.length, users: allUsers });
+    }
+
+    // 3. Single user event
+    if (user && user.email) {
+      const synced = await upsertUserFromSsoData(user);
+      if (synced) invalidateUserCache(synced.id);
+      if (io && synced) {
+        io.emit('user:updated', synced);
+      }
+      return res.json({ success: true, user: synced });
+    }
+
+    // 4. Fallback pull all
+    const result = await pullAllUsersFromSSO();
+    invalidateUserCache();
+    const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
+    if (io) {
+      io.emit('users:synced', allUsers);
+      if ((result as any).deletedCount > 0) {
+        io.emit('card:updated', {});
+      }
+    }
+    return res.json(result);
+  } catch (err: any) {
+    console.error('[SSO Webhook Error]:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// All remaining user endpoints require a valid authenticated session
+router.use(requireAuth);
 
 // Get all users
 router.get('/', async (_req, res) => {
@@ -34,29 +134,25 @@ router.get('/:id/avatar', async (req, res) => {
   }
 });
 
-// Update Profile
+// Update Profile (strictly updates the authenticated user's own profile)
 router.patch('/profile', async (req, res) => {
   try {
-    const { 
-      userId, 
-      name, 
-      jobTitle, 
-      avatarUrl, 
-      theme, 
-      language, 
-      lineUserId, 
+    const userId = req.user!.id;
+    const {
+      name,
+      jobTitle,
+      avatarUrl,
+      theme,
+      language,
+      lineUserId,
       lineNotifyToken,
-      notifyEmail, 
-      notifyLine, 
-      notifyAssigned, 
-      notifyDueDate, 
+      notifyEmail,
+      notifyLine,
+      notifyAssigned,
+      notifyDueDate,
       notifyMention,
       notifyComment
     } = req.body;
-
-    if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
-    }
 
     const updatedUser = await prisma.user.update({
       where: { id: userId },
@@ -76,6 +172,8 @@ router.patch('/profile', async (req, res) => {
         ...(notifyComment !== undefined && { notifyComment })
       }
     });
+
+    invalidateUserCache(userId);
 
     const io = req.app.get('io');
     if (io) {
@@ -100,10 +198,10 @@ router.patch('/profile', async (req, res) => {
   }
 });
 
-// Update User Role
-router.patch('/:id/role', async (req, res) => {
+// Update User Role (Admin only)
+router.patch('/:id/role', requireAdmin, async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const { role } = req.body;
 
     if (!['ADMIN', 'STAFF', 'VIEWER'].includes(role)) {
@@ -114,6 +212,8 @@ router.patch('/:id/role', async (req, res) => {
       where: { id },
       data: { role: role as Role }
     });
+
+    invalidateUserCache(id);
 
     const io = req.app.get('io');
     if (io) {
@@ -126,8 +226,8 @@ router.patch('/:id/role', async (req, res) => {
   }
 });
 
-// Invite / Add Member
-router.post('/invite', async (req, res) => {
+// Invite / Add Member (Admin only)
+router.post('/invite', requireAdmin, async (req, res) => {
   try {
     const { email, name, role = 'STAFF', jobTitle } = req.body;
 
@@ -159,10 +259,10 @@ router.post('/invite', async (req, res) => {
   }
 });
 
-// Toggle User Active Status
-router.patch('/:id/status', async (req, res) => {
+// Toggle User Active Status (Admin only)
+router.patch('/:id/status', requireAdmin, async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const { isActive } = req.body;
 
     const updatedUser = await prisma.user.update({
@@ -170,6 +270,8 @@ router.patch('/:id/status', async (req, res) => {
       data: { isActive: Boolean(isActive) }
     });
 
+    invalidateUserCache(id);
+
     const io = req.app.get('io');
     if (io) {
       io.emit('user:updated', updatedUser);
@@ -181,10 +283,10 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
-// Toggle User Assignable Status (Hide / Show in Task Pickers)
-router.patch('/:id/assignable', async (req, res) => {
+// Toggle User Assignable Status (Hide / Show in Task Pickers, Admin only)
+router.patch('/:id/assignable', requireAdmin, async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const { isAssignable } = req.body;
 
     const updatedUser = await prisma.user.update({
@@ -192,6 +294,8 @@ router.patch('/:id/assignable', async (req, res) => {
       data: { isAssignable: Boolean(isAssignable) }
     });
 
+    invalidateUserCache(id);
+
     const io = req.app.get('io');
     if (io) {
       io.emit('user:updated', updatedUser);
@@ -203,102 +307,12 @@ router.patch('/:id/assignable', async (req, res) => {
   }
 });
 
-// Central SSO Universal Webhook (Real-Time Push from SSO on user create/edit/delete/disable)
-router.post('/sso-sync', async (req, res) => {
-  try {
-    const { secretKey, event, user, users, userId, id, email } = req.body;
-    const { SSO_CONFIG, upsertUserFromSsoData, pullAllUsersFromSSO, reconcileDeletedSsoUsers } = await import('../services/ssoService');
-
-    // Verify Shared Secret Key
-    const authHeader = req.headers['x-sso-secret'] || req.headers['authorization'];
-    const passedSecret = secretKey || authHeader?.toString().replace('Bearer ', '');
-    
-    if (passedSecret && passedSecret !== SSO_CONFIG.sharedSecret) {
-      return res.status(401).json({ error: 'Unauthorized secret key' });
-    }
-
-    const io = req.app.get('io');
-
-    // 1. Explicit user deletion event
-    const isDeleteEvent = event === 'USER_DELETED' || event === 'user.deleted' || event === 'DELETE_USER' || user?.deleted === true;
-    if (isDeleteEvent) {
-      const targetEmail = (email || user?.email)?.toLowerCase()?.trim();
-      const targetId = userId || id || user?.id || user?.userId || user?.ssoUserId;
-
-      const existing = await prisma.user.findFirst({
-        where: {
-          OR: [
-            ...(targetId ? [{ ssoUserId: targetId }, { id: targetId }] : []),
-            ...(targetEmail ? [{ email: targetEmail }] : [])
-          ]
-        }
-      });
-
-      if (existing) {
-        // Keep historical card assignees intact; only deactivate user
-        await prisma.user.update({
-          where: { id: existing.id },
-          data: { isActive: false }
-        });
-        console.log(`[SSO Webhook] 🔒 Deactivated user upon SSO delete event: ${existing.name} (${existing.email})`);
-        
-        const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
-        if (io) {
-          io.emit('users:synced', allUsers);
-        }
-        return res.json({ success: true, deleted: true, user: existing });
-      }
-    }
-
-    // 2. Batch user sync (with full reconciliation)
-    if (Array.isArray(users) && users.length > 0) {
-      const syncedList = [];
-      for (const u of users) {
-        const synced = await upsertUserFromSsoData(u);
-        if (synced) syncedList.push(synced);
-      }
-      const deletedIds = await reconcileDeletedSsoUsers(users);
-      const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
-
-      if (io) {
-        io.emit('users:synced', allUsers);
-        if (deletedIds.length > 0) {
-          io.emit('card:updated', {});
-        }
-      }
-      return res.json({ success: true, count: syncedList.length, deletedCount: deletedIds.length, users: allUsers });
-    }
-
-    // 3. Single user event
-    if (user && user.email) {
-      const synced = await upsertUserFromSsoData(user);
-      if (io && synced) {
-        io.emit('user:updated', synced);
-      }
-      return res.json({ success: true, user: synced });
-    }
-
-    // 4. Fallback pull all
-    const result = await pullAllUsersFromSSO();
-    const allUsers = await prisma.user.findMany({ orderBy: { createdAt: 'asc' } });
-    if (io) {
-      io.emit('users:synced', allUsers);
-      if ((result as any).deletedCount > 0) {
-        io.emit('card:updated', {});
-      }
-    }
-    return res.json(result);
-  } catch (err: any) {
-    console.error('[SSO Webhook Error]:', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // Admin On-Demand Manual Sync from Central SSO
-router.post('/sync-from-sso', async (req, res) => {
+router.post('/sync-from-sso', requireAdmin, async (req, res) => {
   try {
     const { pullAllUsersFromSSO } = await import('../services/ssoService');
     const result = await pullAllUsersFromSSO();
+    invalidateUserCache();
 
     const allUsers = await prisma.user.findMany({
       orderBy: { createdAt: 'asc' }

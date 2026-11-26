@@ -1,13 +1,17 @@
 import { Router } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+router.use(requireAuth);
 
 // Get recent notification delivery logs
 router.get('/logs', async (req, res) => {
   try {
     const logs = await prisma.notificationLog.findMany({
+      where: req.user!.role === 'ADMIN' ? undefined : { userId: req.user!.id },
       take: 50,
       orderBy: { createdAt: 'desc' },
       include: { user: true }
@@ -22,7 +26,14 @@ router.get('/logs', async (req, res) => {
 router.post('/test-email', async (req, res) => {
   try {
     const { email, userId } = req.body;
-    const targetEmail = email || (userId ? (await prisma.user.findUnique({ where: { id: userId } }))?.email : null);
+    const isAdmin = req.user!.role === 'ADMIN';
+    const targetUserId = isAdmin && userId ? userId : req.user!.id;
+    const targetEmail =
+      isAdmin && email
+        ? email
+        : targetUserId !== req.user!.id
+        ? (await prisma.user.findUnique({ where: { id: targetUserId } }))?.email
+        : req.user!.email;
 
     if (!targetEmail) {
       return res.status(400).json({ error: 'Email is required' });
@@ -39,7 +50,7 @@ router.post('/test-email', async (req, res) => {
       priority: 'HIGH',
       dueDate: new Date(Date.now() + 86400000),
       actorName: 'EFL Notification System',
-      userId
+      userId: targetUserId
     });
 
     if (result.success) {
@@ -56,11 +67,13 @@ router.post('/test-email', async (req, res) => {
 router.post('/test', async (req, res) => {
   try {
     const { userId, title, message } = req.body;
-    const user = userId ? await prisma.user.findUnique({ where: { id: userId } }) : null;
+    const isAdmin = req.user!.role === 'ADMIN';
+    const targetUserId = isAdmin && userId ? userId : req.user!.id;
+    const user = await prisma.user.findUnique({ where: { id: targetUserId } });
 
     const { sendNotification } = await import('../services/notificationService');
     await sendNotification({
-      userId,
+      userId: targetUserId,
       email: user?.email || undefined,
       lineUserId: user?.lineUserId || undefined,
       title: title || '📌 มอบหมายงาน: ตรวจสอบและพัฒนา EFL Workflow System',

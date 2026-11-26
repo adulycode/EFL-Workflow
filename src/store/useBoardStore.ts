@@ -450,11 +450,20 @@ export const useBoardStore = create<BoardState>((set, get) => ({
     set({ board: { ...currentBoard, columns: clonedColumns } });
 
     try {
-      await fetch(`/api/cards/${cardId}/move`, {
+      const currentUserId = useAuthStore.getState().currentUser?.id;
+      const res = await fetch(`/api/cards/${cardId}/move`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ columnId: destColId, position })
+        body: JSON.stringify({ columnId: destColId, position, userId: currentUserId })
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        set({ board: currentBoard });
+        console.error('Move rejected by server:', errData.error || res.status);
+        if (errData?.error) {
+          alert(errData.error);
+        }
+      }
     } catch (err) {
       console.error('Failed to persist move:', err);
       set({ board: currentBoard });

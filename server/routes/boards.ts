@@ -1,8 +1,11 @@
 import { Router } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { requireAuth } from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+router.use(requireAuth);
 
 const emitRealtime = (req: any, event: string, data: any) => {
   const io = req.app.get('io');
@@ -11,39 +14,45 @@ const emitRealtime = (req: any, event: string, data: any) => {
   }
 };
 
+// Exported background Auto-Archive sweep (called by scheduler, not on every GET /api/boards)
+export async function runAutoArchiveSweep(io?: any) {
+  try {
+    const autoArchiveCols = await prisma.column.findMany({
+      where: {
+        autoArchiveDays: { gt: 0 }
+      }
+    });
+
+    for (const col of autoArchiveCols) {
+      if (col.autoArchiveDays && col.autoArchiveDays > 0) {
+        const thresholdDate = new Date(Date.now() - col.autoArchiveDays * 24 * 60 * 60 * 1000);
+        const result = await prisma.card.updateMany({
+          where: {
+            columnId: col.id,
+            isArchived: false,
+            updatedAt: { lte: thresholdDate }
+          },
+          data: {
+            isArchived: true
+          }
+        });
+        if (result.count > 0) {
+          console.log(`[AutoArchive] Archived ${result.count} stale card(s) from column "${col.title}"`);
+          if (io) {
+            io.emit('cards:batch-archived', { columnId: col.id, count: result.count });
+          }
+        }
+      }
+    }
+  } catch (archiveErr) {
+    console.error('[AutoArchive Error]', archiveErr);
+  }
+}
+
 // GET Board details with active cards & columns
 router.get('/', async (req, res) => {
   try {
-    const { workspaceId } = req.query;
-
-    // Run Auto-Archive sweep for columns with autoArchiveDays > 0
-    try {
-      const autoArchiveCols = await prisma.column.findMany({
-        where: {
-          autoArchiveDays: { gt: 0 }
-        }
-      });
-
-      for (const col of autoArchiveCols) {
-        if (col.autoArchiveDays && col.autoArchiveDays > 0) {
-          const thresholdDate = new Date(Date.now() - col.autoArchiveDays * 24 * 60 * 60 * 1000);
-          await prisma.card.updateMany({
-            where: {
-              columnId: col.id,
-              isArchived: false,
-              updatedAt: { lte: thresholdDate }
-            },
-            data: {
-              isArchived: true
-            }
-          });
-        }
-      }
-    } catch (archiveErr) {
-      console.error('[AutoArchive Error]', archiveErr);
-    }
-
-    const { boardId } = req.query;
+    const { workspaceId, boardId } = req.query;
 
     let whereClause: any = {};
     if (boardId) {
@@ -212,10 +221,45 @@ router.patch('/columns/:id', async (req, res) => {
   }
 });
 
-// Delete Column
+// Delete Column (Global Admin or Workspace Owner/Admin only)
 router.delete('/columns/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const actorId = req.user!.id;
+
+    const col = await prisma.column.findUnique({
+      where: { id },
+      include: {
+        board: {
+          include: {
+            workspace: { include: { members: true } }
+          }
+        }
+      }
+    });
+
+    if (!col) {
+      return res.status(404).json({ error: 'Column not found' });
+    }
+
+    const ws = col.board.workspace;
+    const canDelete =
+      req.user!.role === 'ADMIN' ||
+      ws.ownerId === actorId ||
+      ws.members.some((m) => m.userId === actorId && (m.role === 'OWNER' || m.role === 'ADMIN'));
+
+    if (!canDelete) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owners or admins can delete columns' });
+    }
+
+    const activeCardCount = await prisma.card.count({
+      where: { columnId: id, isArchived: false }
+    });
+    if (activeCardCount > 0 && req.query.force !== 'true') {
+      return res.status(400).json({
+        error: 'ไม่สามารถลบคอลัมน์ที่มีการ์ดงานค้างอยู่ได้ กรุณาย้ายหรือเก็บการ์ดเข้าคลังก่อนลบ'
+      });
+    }
 
     await prisma.card.deleteMany({ where: { columnId: id } });
     await prisma.column.delete({ where: { id } });
@@ -354,10 +398,42 @@ router.patch('/:id', async (req, res) => {
   }
 });
 
-// Delete Board
+// Delete Board (Global Admin or Workspace Owner/Admin only)
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const actorId = req.user!.id;
+
+    const existing = await prisma.board.findUnique({
+      where: { id },
+      include: {
+        workspace: { include: { members: true } }
+      }
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Board not found' });
+    }
+
+    const ws = existing.workspace;
+    const canDelete =
+      req.user!.role === 'ADMIN' ||
+      ws.ownerId === actorId ||
+      ws.members.some((m) => m.userId === actorId && (m.role === 'OWNER' || m.role === 'ADMIN'));
+
+    if (!canDelete) {
+      return res.status(403).json({ error: 'Permission denied: Only workspace owners or admins can delete boards' });
+    }
+
+    const activeCardCount = await prisma.card.count({
+      where: { column: { boardId: id }, isArchived: false }
+    });
+    if (activeCardCount > 0 && req.query.force !== 'true') {
+      return res.status(400).json({
+        error: 'ไม่สามารถลบบอร์ดที่มีการ์ดงานค้างอยู่ได้ กรุณาย้ายหรือเก็บการ์ดเข้าคลังก่อนลบ'
+      });
+    }
+
     const board = await prisma.board.delete({ where: { id } });
     emitRealtime(req, 'board:deleted', { id, workspaceId: board.workspaceId });
     res.json({ success: true, workspaceId: board.workspaceId });

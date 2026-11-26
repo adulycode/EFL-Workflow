@@ -47,6 +47,20 @@ function extractCardId(toEmail: string, subject: string, bodyText: string): stri
  */
 router.post('/inbound-email', async (req, res) => {
   try {
+    const expectedSecret =
+      process.env.INBOUND_WEBHOOK_SECRET ||
+      process.env.SSO_SHARED_SECRET ||
+      'super-secret-jwt-key-for-efl-sso-change-in-production-123456789';
+    const passedSecret =
+      req.headers['x-webhook-secret'] ||
+      req.headers['x-sso-secret'] ||
+      req.headers['authorization']?.toString().replace('Bearer ', '') ||
+      req.body?.secret;
+
+    if (!passedSecret || passedSecret !== expectedSecret) {
+      return res.status(401).json({ error: 'Unauthorized webhook secret' });
+    }
+
     const payload = req.body;
     console.log('[Inbound Email Webhook] Received incoming email payload:', {
       from: payload.from,

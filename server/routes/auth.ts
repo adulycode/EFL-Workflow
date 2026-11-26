@@ -1,11 +1,17 @@
 import { Router } from 'express';
 import { PrismaClient } from '@prisma/client';
+import {
+  requireAuth,
+  signSessionToken,
+  setSessionCookie,
+  clearSessionCookie
+} from '../middleware/auth';
 
 const router = Router();
 const prisma = new PrismaClient();
 
-// Get all organization team members (up to 20)
-router.get('/users', async (req, res) => {
+// Get all organization team members (authenticated)
+router.get('/users', requireAuth, async (req, res) => {
   try {
     const users = await prisma.user.findMany({
       orderBy: { name: 'asc' }
@@ -16,65 +22,26 @@ router.get('/users', async (req, res) => {
   }
 });
 
-// Update profile / LINE ID / Notification preferences
-router.patch('/users/:id', async (req, res) => {
+// Get currently authenticated user profile from verified session
+router.get('/me', requireAuth, async (req, res) => {
   try {
-    const { id } = req.params;
-    const { lineUserId, name, role, avatarUrl, notifyEmail, notifyLine } = req.body;
-    const updated = await prisma.user.update({
-      where: { id },
-      data: {
-        lineUserId: lineUserId !== undefined ? lineUserId : undefined,
-        name: name !== undefined ? name : undefined,
-        role: role !== undefined ? role : undefined,
-        avatarUrl: avatarUrl !== undefined ? avatarUrl : undefined,
-        notifyEmail: notifyEmail !== undefined ? Boolean(notifyEmail) : undefined,
-        notifyLine: notifyLine !== undefined ? Boolean(notifyLine) : undefined
-      }
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.id }
     });
-    const io = req.app.get('io');
-    if (io) {
-      io.emit('user:updated', updated);
+    if (!user || !user.isActive) {
+      clearSessionCookie(req, res);
+      return res.status(401).json({ error: 'User not found or inactive' });
     }
-
-    if (name !== undefined || avatarUrl !== undefined) {
-      import('../services/ssoService').then(({ syncProfileToSSO }) => {
-        syncProfileToSSO({
-          ssoUserId: updated.ssoUserId,
-          email: updated.email,
-          name: updated.name,
-          avatarUrl: updated.avatarUrl || undefined
-        }).catch((err) => console.error('[Two-Way Sync Error]:', err.message));
-      });
-    }
-
-    res.json(updated);
+    res.json({ user });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Google OAuth simulation / Verification callback
-router.post('/google-auth', async (req, res) => {
-  try {
-    const { email, name, avatarUrl } = req.body;
-    if (!email) return res.status(400).json({ error: 'Email required' });
-
-    let user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      user = await prisma.user.create({
-        data: {
-          email,
-          name: name || email.split('@')[0],
-          avatarUrl: avatarUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(name || email)}`
-        }
-      });
-    }
-
-    res.json({ user, token: 'mock-jwt-token-' + user.id });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+// Logout and clear session cookie
+router.post('/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ success: true });
 });
 
 // ================= EFL CENTRAL SSO ENDPOINTS =================
@@ -90,10 +57,16 @@ router.post('/sso-login', async (req, res) => {
     const { consumeSsoToken } = await import('../services/ssoService');
     const user = await consumeSsoToken(token);
 
+    const sessionToken = signSessionToken({
+      id: user.id,
+      email: user.email,
+      role: user.role
+    });
+    setSessionCookie(req, res, sessionToken);
+
     res.json({
       success: true,
-      user,
-      token: 'efl-session-' + user.id
+      user
     });
   } catch (err: any) {
     console.error('[SSO Login Error]', err);
